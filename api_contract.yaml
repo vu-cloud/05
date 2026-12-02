@@ -1,0 +1,875 @@
+yaml_content = """openapi: 3.0.3
+info:
+  title: AI-05 Personalized Follow-Up Composer API
+  version: 1.4.0
+  description: >
+    Tài liệu giao tiếp API chuẩn (API Contract - Bản cập nhật Tuần 3)
+    đồng bộ giữa AI, BE1, BE2, FE1 và FE2. Sử dụng gemini-3.5-flash-lite,
+    cú pháp token thống nhất [LOCKED_FACT:<ID>], lưu trữ DB kết hợp JSONB,
+    kiểm tra điều kiện hợp lệ (Eligibility 13 mã lý do) và cơ chế phê duyệt chặt chẽ.
+
+servers:
+  - url: http://localhost:8000/api/v1
+    description: Local Development Server
+
+tags:
+  - name: AI Drafting
+    description: Khởi tạo bản nháp bằng Gemini 3.5 Flash Lite và bảo vệ Locked Facts
+  - name: Context & Search
+    description: Tra cứu liên hệ, vụ việc, kiểm tra Eligibility, gỡ trùng danh tính và đồng bộ dữ liệu BE1
+  - name: Drafts & Approval Workflow
+    description: Quản lý hàng đợi duyệt, chỉnh sửa an toàn (PATCH), chuyển cấp Supervisor và xuất bản
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >
+        Token chuẩn RS256. Payload bắt buộc chứa trường `role`
+        (Các vai trò hợp lệ: `Composer`, `Reviewer`, `Supervisor`, `Admin`).
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: >
+        Dùng cho luồng gọi nội bộ (service-to-service) của BE1 khi nạp batch CSV
+        và đồng bộ sự kiện sau khi restore database.
+
+  schemas:
+    LockedFactItem:
+      type: object
+      required:
+        - fact_id
+        - original_value
+      properties:
+        fact_id:
+          type: string
+          example: "TOTAL_AMOUNT"
+          description: Mã định danh duy nhất của dữ kiện (dùng trong cú pháp [LOCKED_FACT:<ID>]).
+        fact_type:
+          type: string
+          enum: [PRICE, QUANTITY, DATE, COMMERCIAL_OTHER]
+          example: "PRICE"
+        original_value:
+          type: string
+          example: "50.000.000"
+          description: Giá trị gốc bất biến từ cơ sở dữ liệu BE1 (không làm tròn, tính trước VAT).
+        unit:
+          type: string
+          nullable: true
+          example: "VNĐ"
+        source_table:
+          type: string
+          example: "commercial_facts"
+        record_id:
+          type: string
+          example: "CF001"
+        record_version:
+          type: integer
+          example: 1
+
+    LockedFactMetadataEntry:
+      type: object
+      required:
+        - value
+        - source_table
+        - record_id
+        - record_version
+      properties:
+        value:
+          type: string
+          example: "50.000.000 VNĐ"
+        source_table:
+          type: string
+          example: "commercial_facts"
+        record_id:
+          type: string
+          example: "CF001"
+        record_version:
+          type: integer
+          example: 1
+
+    DraftRequest:
+      type: object
+      required:
+        - tenant_id
+        - purpose
+        - user_prompt
+        - locked_facts
+      properties:
+        tenant_id:
+          type: string
+          example: "tenant_hkdn_001"
+          description: Mã định danh tổ chức để cô lập dữ liệu Redis Cache.
+        contact_id:
+          type: string
+          nullable: true
+          example: "CON-00001"
+        case_id:
+          type: string
+          nullable: true
+          example: "CASE-00001"
+        purpose:
+          type: string
+          enum: [quote_follow_up, service_progress, meeting_recap]
+          example: "quote_follow_up"
+          description: Họ template soạn thảo chuẩn hóa (khớp business_rules.json của BE1).
+        user_prompt:
+          type: string
+          example: "Viết email theo dõi báo giá cho khách hàng An Phát."
+          description: Yêu cầu soạn thảo cụ thể (không nhúng số liệu thương mại thô vào đây).
+        internal_evidence:
+          type: string
+          nullable: true
+          example: "Khách hàng đã trao đổi kỹ thuật ngày 16/11/2026."
+          description: Bối cảnh bổ sung từ BE1/BE2 (tách bạch hoàn toàn khỏi mảng locked_facts ở tầng ngoài).
+        locked_facts:
+          type: array
+          description: >
+            Mảng dữ kiện bất biến tách riêng ở tầng ngoài payload request
+            để AI khóa cứng bằng cú pháp [LOCKED_FACT:<ID>].
+          items:
+            $ref: '#/components/schemas/LockedFactItem'
+
+    DraftData:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+          description: Mã bản nháp (UUID trong bảng drafts).
+        customer_content:
+          type: string
+          example: "Kính gửi Quý khách, Song Nhật xin phép theo dõi báo giá [LOCKED_FACT:QUOTE_ID] với tổng giá trị [LOCKED_FACT:TOTAL_AMOUNT], có hiệu lực đến ngày [LOCKED_FACT:VALID_UNTIL]."
+          description: >
+            Nội dung lưu trong DB còn giữ nguyên token [LOCKED_FACT:<ID>].
+            FE2 tự parse regex \\[LOCKED_FACT:([A-Za-z0-9_\\-]+)\\] trên client để render thẻ chỉ đọc.
+        draft_content:
+          type: string
+          example: "Kính gửi Quý khách, Song Nhật xin phép theo dõi báo giá BG-001 với tổng giá trị 50.000.000 VNĐ, có hiệu lực đến ngày 30/11/2026."
+          description: Nội dung đã được Backend thay thế token bằng giá trị thực để hiển thị cho Reviewer.
+        locked_facts_metadata:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/LockedFactMetadataEntry'
+          example:
+            QUOTE_ID:
+              value: "BG-001"
+              source_table: "commercial_facts"
+              record_id: "CF001"
+              record_version: 1
+            TOTAL_AMOUNT:
+              value: "50.000.000 VNĐ"
+              source_table: "commercial_facts"
+              record_id: "CF001"
+              record_version: 1
+            VALID_UNTIL:
+              value: "30/11/2026"
+              source_table: "commercial_facts"
+              record_id: "CF001"
+              record_version: 1
+          description: Cột JSONB lưu thông tin, giá trị thực và nguồn truy vết của từng Locked Fact.
+        version:
+          type: integer
+          example: 1
+          description: Phiên bản bản nháp (tự động tăng mỗi lần PATCH hợp lệ).
+        status:
+          type: string
+          enum: [Bản nháp, Cần bổ sung, Chờ duyệt, Đã duyệt để xuất, Đã xuất, Cần duyệt lại, Bị giữ]
+          example: "Chờ duyệt"
+        updated_at:
+          type: string
+          format: date-time
+          example: "2026-11-28T13:30:00Z"
+        model_used:
+          type: string
+          example: "gemini-3.5-flash-lite"
+        retries_used:
+          type: integer
+          enum: [0, 1]
+          example: 0
+          description: Số lần Module AI tự động retry nội bộ (tối đa 1 lần).
+
+    DraftResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: "success"
+        data:
+          $ref: '#/components/schemas/DraftData'
+
+    DraftPatchRequest:
+      type: object
+      required:
+        - customer_content
+      properties:
+        customer_content:
+          type: string
+          example: "Kính gửi Quý khách, Song Nhật trân trọng theo dõi báo giá [LOCKED_FACT:QUOTE_ID] với tổng giá trị [LOCKED_FACT:TOTAL_AMOUNT], có hiệu lực đến ngày [LOCKED_FACT:VALID_UNTIL]."
+          description: >
+            Nội dung câu chữ sau khi Reviewer chỉnh sửa trên UI nhưng BẮT BUỘC giữ nguyên
+            nguyên vẹn các token [LOCKED_FACT:<ID>]. Client không được gửi hoặc sửa đổi
+            trực tiếp locked_facts_metadata.
+
+    DraftReviewActionRequest:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum: [approve, return_for_revision, hold, escalate_supervisor]
+          example: "approve"
+        comment:
+          type: string
+          nullable: true
+          example: "Nội dung chuẩn xác, đồng ý phê duyệt để xuất."
+          description: Bắt buộc nhập lý do khi chọn `return_for_revision` hoặc `hold`.
+
+    ContextSearchRecord:
+      type: object
+      properties:
+        id:
+          type: string
+          example: "commercial-ap240"
+        result:
+          type: string
+          example: "Báo giá thiết bị AP-240"
+        source:
+          type: string
+          example: "Dữ kiện thương mại"
+        date:
+          type: string
+          example: "17/11/2026"
+        version:
+          type: string
+          example: "v3"
+        source_table:
+          type: string
+          example: "commercial_facts"
+          description: Tên bảng gốc bên BE1 để ánh xạ sang LockedFactItem.
+        record_id:
+          type: string
+          example: "CF001"
+          description: Khóa chính bản ghi bên BE1.
+        record_version:
+          type: integer
+          example: 3
+          description: Số phiên bản bản ghi (integer) phục vụ kiểm tra SOURCE_CHANGED.
+        disclosable:
+          type: boolean
+          example: true
+          description: Chỉ trả về bản ghi có disclosable=true.
+        occurred_at:
+          type: string
+          format: date-time
+          example: "2026-11-17T08:30:00Z"
+          description: Thời điểm phát sinh sự kiện nghiệp vụ bên BE1.
+        approved_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: "2026-11-18T09:15:00Z"
+          description: Thời điểm dữ kiện thương mại được phê duyệt (null nếu chưa duyệt).
+        warnings:
+          type: array
+          items:
+            type: string
+          example: ["W_STALE"]
+          description: Cảnh báo cấp dòng (ví dụ W_STALE) để hiển thị cờ lưu ý cho Reviewer.
+
+    EligibilityReasonCode:
+      type: string
+      enum:
+        - IDENTITY_AMBIGUOUS
+        - PURPOSE_NOT_PERMITTED
+        - EMAIL_UNVERIFIED
+        - DISCLOSURE_NOT_ALLOWED
+        - OPT_OUT_MARKETING
+        - APPROVAL_REQUIRED
+        - UNAPPROVED_COMMERCIAL_CLAIM
+        - DATA_STALE
+        - FEED_MISSING
+        - QUARANTINED_UPDATE
+        - MISSING_CONTACT_EMAIL
+        - INCOMPLETE_COMMERCIAL_FACT
+        - POLICY_RESTRICTED
+      example: "EMAIL_UNVERIFIED"
+      description: >
+        Bộ 13 mã lý do chuẩn của BE1 (đã bổ sung EMAIL_UNVERIFIED và DISCLOSURE_NOT_ALLOWED
+        so với 11 mã gốc).
+
+    EligibilityCheckResponse:
+      type: object
+      required:
+        - status
+        - disclosable
+        - reason_codes
+      properties:
+        status:
+          type: string
+          enum: [ELIGIBLE, NEEDS_INFO, HELD]
+          example: "HELD"
+          description: Trạng thái điều kiện dữ liệu nguồn từ BE1.
+        disclosable:
+          type: boolean
+          example: false
+        reason_codes:
+          type: array
+          items:
+            $ref: '#/components/schemas/EligibilityReasonCode'
+        warnings:
+          type: array
+          items:
+            type: string
+          example: ["W_STALE"]
+        occurred_at:
+          type: string
+          format: date-time
+          example: "2026-11-17T08:30:00Z"
+        approved_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: "2026-11-18T09:15:00Z"
+
+    IdentityResolutionRequest:
+      type: object
+      required:
+        - account_id
+        - selected_contact_id
+      properties:
+        account_id:
+          type: string
+          example: "ACC-00012"
+        selected_contact_id:
+          type: string
+          example: "CON-00001"
+        note:
+          type: string
+          nullable: true
+          example: "Xác nhận đúng người phụ trách mua hàng."
+
+    IdentityResolutionResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: "success"
+        account_id:
+          type: string
+          example: "ACC-00012"
+        selected_contact_id:
+          type: string
+          example: "CON-00001"
+        new_eligibility_status:
+          type: string
+          enum: [ELIGIBLE, NEEDS_INFO, HELD]
+          example: "ELIGIBLE"
+
+    ChangeEventsResyncRequest:
+      type: object
+      required:
+        - restore_timestamp
+      properties:
+        restore_timestamp:
+          type: string
+          format: date-time
+          example: "2026-12-01T02:00:00Z"
+        last_known_seq:
+          type: integer
+          nullable: true
+          example: 19980
+
+    ChangeEventsResyncResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: "success"
+        current_seq:
+          type: integer
+          example: 19980
+        replayed_events_count:
+          type: integer
+          example: 12
+
+    LockedFactValidationErrorResponse:
+      type: object
+      properties:
+        code:
+          type: string
+          enum:
+            - LOCKED_FACT_MISSING
+            - LOCKED_FACT_MODIFIED
+            - UNKNOWN_LOCKED_FACT
+            - DUPLICATE_LOCKED_FACT
+            - UNAPPROVED_COMMERCIAL_CLAIM
+            - SOURCE_CHANGED
+          example: "LOCKED_FACT_MODIFIED"
+        message:
+          type: string
+          example: "Không được phép thay đổi hoặc xóa Locked Fact bắt buộc."
+        details:
+          type: object
+          additionalProperties: true
+          example:
+            token: "TOTAL_AMOUNT"
+
+    ErrorResponse:
+      type: object
+      properties:
+        detail:
+          type: object
+          properties:
+            error_code:
+              type: string
+              example: "TOKEN_LIMIT_EXCEEDED"
+            message:
+              type: string
+              example: "Dữ liệu ngữ cảnh vượt quá giới hạn cứng 6000 tokens."
+
+paths:
+  /drafts/generate:
+    post:
+      tags: [AI Drafting]
+      summary: Tạo bản nháp nội dung bằng AI (gemini-3.5-flash-lite)
+      description: >
+        Nhận ngữ cảnh và mảng `locked_facts` tách biệt ở tầng ngoài payload.
+        Kiểm tra giới hạn cứng 6.000 tokens đầu vào, kiểm tra Redis Cache theo `tenant_id`,
+        gọi Gemini 3.5 Flash Lite (tối đa 900 tokens đầu ra) sinh token [LOCKED_FACT:<ID>].
+        Kích hoạt tối đa 1 lần retry nội bộ nếu AI vi phạm quy tắc token; nếu lần retry vẫn lỗi
+        thì trả mã HTTP 422 về Backend/Client.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DraftRequest'
+      responses:
+        '200':
+          description: Soạn thảo và lưu bản nháp thành công.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DraftResponse'
+        '400':
+          description: Dữ liệu đầu vào vượt quá 6.000 tokens (`TOKEN_LIMIT_EXCEEDED`) hoặc dữ kiện không hợp lệ (`INVALID_FACT_VALUE`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Thiếu JWT Token, Token hết hạn (`TOKEN_EXPIRED`) hoặc sai chữ ký (`TOKEN_INVALID`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Sai phân quyền RBAC (`FORBIDDEN_ROLE`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Vi phạm quy tắc Locked Fact sau khi đã retry nội bộ 1 lần.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LockedFactValidationErrorResponse'
+        '429':
+          description: Chạm giới hạn Rate Limit của Google Gemini API (`AI_RATE_LIMITED`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Lỗi cấu hình `GEMINI_API_KEY` (`AI_CONFIG_ERROR`) hoặc lỗi nội bộ hệ thống.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Dịch vụ Google Gemini tạm thời gián đoạn (`AI_UNAVAILABLE`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '504':
+          description: Google Gemini phản hồi quá thời gian quy định (`AI_TIMEOUT`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /context/search:
+    get:
+      tags: [Context & Search]
+      summary: Tra cứu thông tin liên hệ, vụ việc và dữ kiện thương mại (BE1)
+      description: >
+        Chỉ trả về các bản ghi có `disclosable=true` và nằm trong phạm vi phân quyền RBAC của người dùng.
+        Áp dụng quy tắc Fail Closed (luôn trả bản hiện hành hợp lệ nếu bản cập nhật mới đang bị cách ly).
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+            example: "AP-240"
+          description: Từ khóa tìm kiếm theo liên hệ, công ty, mã sản phẩm, số báo giá hoặc vụ việc.
+      responses:
+        '200':
+          description: Danh sách kết quả phù hợp trong phạm vi được phép xem.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "success"
+                  total:
+                    type: integer
+                    example: 3
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ContextSearchRecord'
+        '401':
+          description: Lỗi xác thực JWT.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /eligibility/check:
+    get:
+      tags: [Context & Search]
+      summary: Kiểm tra điều kiện hợp lệ (Eligibility) của dữ liệu nguồn (BE1)
+      description: >
+        BE2 gọi trước khi tạo bản nháp (/drafts/generate) và trước khi xuất bản (/drafts/{draft_id}/export)
+        để xác minh liên hệ/vụ việc đạt ELIGIBLE hay đang ở trạng thái NEEDS_INFO / HELD.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: contact_id
+          in: query
+          required: true
+          schema:
+            type: string
+            example: "CON-00001"
+        - name: case_id
+          in: query
+          required: false
+          schema:
+            type: string
+            example: "CASE-00001"
+        - name: purpose
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [quote_follow_up, service_progress, meeting_recap]
+            example: "quote_follow_up"
+      responses:
+        '200':
+          description: Kết quả đánh giá điều kiện hợp lệ từ BE1.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EligibilityCheckResponse'
+        '401':
+          description: Lỗi xác thực JWT.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /identity-resolutions:
+    post:
+      tags: [Context & Search]
+      summary: Gỡ trạng thái HELD khi có nhiều contact hoặc trùng tên trong cùng account (BE1 + FE2)
+      description: >
+        Cho phép Reviewer/Supervisor chọn đúng contact đại diện cho một account bị gắn mã
+        IDENTITY_AMBIGUOUS để mở khóa hồ sơ sang trạng thái ELIGIBLE.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IdentityResolutionRequest'
+      responses:
+        '200':
+          description: Đã chốt danh tính liên hệ và cập nhật lại trạng thái bản ghi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IdentityResolutionResponse'
+        '401':
+          description: Lỗi xác thực JWT.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Sai phân quyền RBAC (`FORBIDDEN_ROLE`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /sync/change-events/resync:
+    post:
+      tags: [Context & Search]
+      summary: Đồng bộ lại mốc seq của change_events giữa BE1 và BE2 sau khi restore backup
+      description: >
+        Endpoint nội bộ dùng khi phục hồi cơ sở dữ liệu từ bản backup khiến seq của change_events
+        bị lùi, giúp BE2 đồng bộ lại phiên bản record_version tránh cảnh báo sai SOURCE_CHANGED.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeEventsResyncRequest'
+      responses:
+        '200':
+          description: Đồng bộ lại chuỗi sự kiện thành công.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeEventsResyncResponse'
+        '401':
+          description: Thiếu hoặc sai X-API-Key nội bộ.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /drafts:
+    get:
+      tags: [Drafts & Approval Workflow]
+      summary: Lấy danh sách bản nháp trong hàng đợi duyệt (BE2 -> FE2)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [Bản nháp, Cần bổ sung, Chờ duyệt, Đã duyệt để xuất, Đã xuất, Cần duyệt lại, Bị giữ]
+        - name: purpose
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [quote_follow_up, service_progress, meeting_recap]
+        - name: customer
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Danh sách hồ sơ bản nháp theo bộ lọc.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "success"
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DraftData'
+
+  /drafts/{draft_id}:
+    get:
+      tags: [Drafts & Approval Workflow]
+      summary: Xem chi tiết bản nháp, metadata khóa cứng và lịch sử chỉnh sửa (SCRUM-39)
+      description: >
+        Trả về `customer_content` (chứa token [LOCKED_FACT:<ID>]), `draft_content`
+        (đã điền giá trị thực để hiển thị cho Reviewer) và `locked_facts_metadata` (JSONB).
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: draft_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+            example: "550e8400-e29b-41d4-a716-446655440000"
+      responses:
+        '200':
+          description: Chi tiết hồ sơ phê duyệt.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DraftResponse'
+        '404':
+          description: Không tìm thấy bản nháp (`DRAFT_NOT_FOUND`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    patch:
+      tags: [Drafts & Approval Workflow]
+      summary: Lưu nội dung chỉnh sửa từ Reviewer và bảo toàn Locked Fact (BE2)
+      description: >
+        FE2 hiển thị thẻ chỉ đọc (read-only) trên UI nhưng gửi về Backend văn bản
+        `customer_content` vẫn giữ nguyên các token [LOCKED_FACT:<ID>].
+        BE2 đối chiếu token với `locked_facts_metadata` và quy tắc template:
+        - Cho phép sửa lời chào, câu chữ thông thường.
+        - Từ chối (HTTP 422) nếu xóa/sửa tên token, thêm token lạ, lặp token trái phép,
+          tự ý thêm số tiền/chiết khấu/cam kết chưa duyệt, hoặc dữ liệu nguồn đã thay đổi.
+        - Hợp lệ thì lưu nội dung mới, tăng `version` và ghi log `draft_edit_history`.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: draft_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+            example: "550e8400-e29b-41d4-a716-446655440000"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DraftPatchRequest'
+      responses:
+        '200':
+          description: Cập nhật nội dung thành công, đã tăng version và lưu lịch sử chỉnh sửa.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DraftResponse'
+        '422':
+          description: Vi phạm quy tắc bảo toàn Locked Fact hoặc dữ liệu nguồn thay đổi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LockedFactValidationErrorResponse'
+
+  /drafts/{draft_id}/review:
+    post:
+      tags: [Drafts & Approval Workflow]
+      summary: Thực hiện hành động phê duyệt, trả lại bổ sung, giữ hồ sơ hoặc chuyển Supervisor
+      description: >
+        Khi phê duyệt (`approve`), BE2 đóng băng phiên bản nội dung đã thay thế token
+        cùng `locked_facts_metadata` tương ứng để bảo đảm Export đúng nội dung đã duyệt
+        (không tự thay thế bằng giá trị nguồn mới sau khi duyệt).
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: draft_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+            example: "550e8400-e29b-41d4-a716-446655440000"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DraftReviewActionRequest'
+      responses:
+        '200':
+          description: Chuyển trạng thái gói nháp thành công.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "success"
+                  new_state:
+                    type: string
+                    example: "Đã duyệt để xuất"
+        '403':
+          description: Vượt thẩm quyền duyệt điều khoản riêng (`EXCEEDS_APPROVAL_AUTHORITY` - cần chuyển Supervisor).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Dữ liệu nguồn đã thay đổi trước khi duyệt (`SOURCE_CHANGED`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LockedFactValidationErrorResponse'
+
+  /drafts/{draft_id}/export:
+    post:
+      tags: [Drafts & Approval Workflow]
+      summary: Xuất bản nội dung gửi khách hàng (Chỉ xuất phần disclosable đã duyệt)
+      description: >
+        Kiểm tra lại điều kiện hợp lệ (Eligibility) và hiệu lực phê duyệt trước khi Export.
+        Xuất đúng bản snapshot đã thay thế token tại thời điểm phê duyệt, chuyển trạng thái
+        sang `Đã xuất` và loại bỏ hoàn toàn giá vốn/ghi chú nội bộ.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: draft_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+            example: "550e8400-e29b-41d4-a716-446655440000"
+      responses:
+        '200':
+          description: Xuất bản nội dung thành công.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "success"
+                  exported_content:
+                    type: string
+                    example: "Kính gửi Quý khách, Song Nhật xin phép theo dõi báo giá BG-001 với tổng giá trị 50.000.000 VNĐ, có hiệu lực đến ngày 30/11/2026."
+                  new_state:
+                    type: string
+                    example: "Đã xuất"
+        '400':
+          description: Bản nháp chưa ở trạng thái `Đã duyệt để xuất` (`INVALID_WORKFLOW_STATE`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Hiệu lực phê duyệt bị vô hiệu hóa do dữ liệu nguồn thay đổi (`SOURCE_CHANGED`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LockedFactValidationErrorResponse'
+"""
+
+with open("api_contract.yaml", "w", encoding="utf-8") as f:
+    f.write(yaml_content)
+
+print("Wrote api_contract.yaml successfully, total lines:", len(yaml_content.splitlines()))
